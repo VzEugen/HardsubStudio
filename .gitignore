@@ -1,0 +1,13 @@
+venv/
+.venv/
+__pycache__/
+*.py[cod]
+build/
+dist/
+*.exe
+*.lnk
+*.log
+*.bak
+.env
+settings.json
+*.session*
