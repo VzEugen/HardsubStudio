@@ -1,5 +1,6 @@
 from __future__ import annotations
 import hashlib, json, os, queue, re, shlex, shutil, subprocess, sys, threading, time, tkinter as tk, winreg
+import webbrowser
 from multiprocessing.connection import Client, Listener
 from concurrent.futures import ThreadPoolExecutor
 from dataclasses import dataclass, field
@@ -681,10 +682,11 @@ class Dropdown(tk.Canvas):
                 self.command(val)
 MAX_PARALLEL=15
 NO_WINDOW=getattr(subprocess,"CREATE_NO_WINDOW",0)
+FFMPEG_DOWNLOAD_URL="https://ffmpeg.org/download.html"
 VIDEO_EXTENSIONS={".mkv",".mov",".mp4"}
 APP_DIR=Path(os.environ.get("APPDATA",str(Path.home())))/"HardsubStudio"
 CONFIG_PATH=APP_DIR/"settings.json"
-DEFAULT_OPTIONS="""-map 0:v
+DEFAULT_OPTIONS="""-map 0:v:0
 {audio_maps}
 -loglevel error
 -c:v h264_amf
@@ -699,28 +701,45 @@ DEFAULT_OPTIONS="""-map 0:v
 -ac 2
 -progress pipe:1
 -nostats"""
-DEFAULT_COMMAND = "\n".join([
-    "ffmpeg -y \\",
-    "  -hide_banner \\",
-    '  -i "$input_video" \\',
-    '  -vf "ass=\'$subtitle_file_filter\',format=yuv420p" \\',
-    "  -map 0:v \\",
-    '  "${audio_maps[@]}" \\',
-    "  -loglevel error \\",
-    "  -c:v h264_amf \\",
-    "  -usage transcoding \\",
-    "  -quality quality \\",
-    "  -rc cqp \\",
-    "  -qp_i 19 \\",
-    "  -qp_p 19 \\",
-    "  -qp_b 21 \\",
-    "  -c:a aac \\",
-    "  -b:a 192k \\",
-    "  -ac 2 \\",
-    "  -progress pipe:1 \\",
-    "  -nostats \\",
-    '  "$output_video"',
-])
+ENCODER_PROFILES = {
+ "cpu": DEFAULT_OPTIONS.replace("-c:v h264_amf\n-usage transcoding\n-quality quality\n-rc cqp\n-qp_i 19\n-qp_p 19\n-qp_b 21",
+     "-c:v libx264\n-preset medium\n-tune animation\n-crf 19"),
+ "nvidia": DEFAULT_OPTIONS.replace("-c:v h264_amf\n-usage transcoding\n-quality quality\n-rc cqp\n-qp_i 19\n-qp_p 19\n-qp_b 21",
+     "-c:v h264_nvenc\n-preset p1\n-cq 19\n-maxrate 6M\n-bufsize 12M"),
+ "radeon": DEFAULT_OPTIONS,
+}
+
+def matching_profile(options):
+ try:tokens=shlex.split(options)
+ except ValueError:return "custom"
+ return next((name for name,value in ENCODER_PROFILES.items() if tokens==shlex.split(value)),"custom")
+
+def upgrade_default_mapping(options):
+ # Upgrade only unchanged presets from the earlier release.
+ for value in ENCODER_PROFILES.values():
+  old=value.replace("-map 0:v:0","-map 0:v",1)
+  try:
+   if shlex.split(options)==shlex.split(old):return value
+  except ValueError:break
+ return options
+
+def migrate_options(settings):
+ advanced=settings.get("advanced_command","").strip()
+ if advanced:
+  try:
+   tokens=shlex.split(advanced.replace("\\\r\n"," ").replace("\\\n"," "))
+   end=next(i for i,t in enumerate(tokens) if t in ("$output_video","${output_video}"))
+   args=[];i=1
+   while i<end:
+    if tokens[i] in ("-i","-vf","-filter:v"):
+     i+=2;continue
+    if tokens[i] not in ("-y","-hide_banner"):
+     args.append("{audio_maps}" if tokens[i]=="${audio_maps[@]}" else tokens[i])
+    i+=1
+   if args:settings["ffmpeg_options"]=" ".join(t if t=="{audio_maps}" else shlex.quote(t) for t in args)
+  except (ValueError,StopIteration):pass
+  settings["advanced_command"]=""
+ return settings
 TXT={
 "ru":{"brand":"HARDSUB STUDIO","title":"Очередь рендера","subtitle":"Выбери видео и нажми «Старт», когда всё проверишь.","files":"+  Видео","folder":"+  Папка","all":"Выбрать всё","none":"Снять выбор","start":"▶  Старт","settings":"Настройки","avg":"Средняя скорость","watermark":"Плашка Telegram","cancel":"×  Отмена","checking":"ПРОВЕРКА","ready":"ГОТОВО К СТАРТУ","unavailable":"НЕТ СУБТИТРОВ","queued":"В ОЧЕРЕДИ","preparing":"ИЗВЛЕЧЕНИЕ","running":"РЕНДЕР","stopping":"ОСТАНОВКА","done":"ГОТОВО","failed":"ОШИБКА","cancelled":"ОТМЕНЕНО","skipped":"ПРОПУЩЕНО","sidecar":"ASS-файл рядом","embedded":"Русские субтитры внутри контейнера","no_subs":"Нет .ass рядом и русской дорожки в контейнере","no_probe":"Не найден ffprobe","extract":"Извлечение русских субтитров…","close_hint":"Закрытие остановит активные рендеры","empty":"Добавь видеофайлы или папку.","settings_title":"Настройки","language":"Язык приложения","parallel":"Одновременные рендеры","resource_warning":"Большее число рендеров может сильно нагружать компьютер.","context":"Добавить в контекстное меню Windows","builtin":"FFmpeg запускается прямо из приложения. Отдельный .sh не нужен.","deps":"Проверить зависимости","options":"Параметры FFmpeg","advanced":"Полностью редактировать команду…","save":"Сохранить","saved":"Настройки сохранены","middle":"Можно менять только параметры между защищёнными -i, -vf и выходным файлом.","fixed":"Защищено: ffmpeg -y -hide_banner -i <видео> -vf <ASS-фильтр> … <выходной MP4>","warning":"Расширенный режим запускает FFmpeg напрямую, без shell. Сохрани переменные $input_video, $subtitle_file_filter, ${audio_maps[@]} и $output_video.","reset":"Сбросить команду","error":"Ошибка","start_n":"Старт · {n}","confirm":"Остановить активные рендеры и закрыть?","active":"Активно"},
 "en":{"brand":"HARDSUB STUDIO","title":"Render queue","subtitle":"Choose videos, review subtitles, then press Start.","files":"+  Videos","folder":"+  Folder","all":"Select all","none":"Clear selection","start":"▶  Start","settings":"Settings","avg":"Average speed","watermark":"Telegram banner","cancel":"×  Cancel","checking":"CHECKING","ready":"READY","unavailable":"NO SUBTITLES","queued":"IN QUEUE","preparing":"EXTRACTING","running":"RENDERING","stopping":"STOPPING","done":"DONE","failed":"FAILED","cancelled":"CANCELLED","skipped":"SKIPPED","sidecar":"Sidecar ASS file","embedded":"Embedded Russian subtitles","no_subs":"No sidecar ASS or Russian subtitle stream","no_probe":"ffprobe not found","extract":"Extracting Russian subtitles…","close_hint":"Closing stops active renders","empty":"Add video files or a folder.","settings_title":"Settings","language":"Interface language","parallel":"Concurrent renders","resource_warning":"More renders can put heavy load on your computer.","context":"Add to Windows context menu","builtin":"FFmpeg runs directly from this app. No .sh file is needed.","deps":"Check dependencies","options":"FFmpeg options","advanced":"Edit the complete command…","save":"Save","saved":"Settings saved","middle":"Edit only options between the protected -i, -vf and output arguments.","fixed":"Protected: ffmpeg -y -hide_banner -i <video> -vf <ASS filter> … <output MP4>","warning":"Advanced mode runs FFmpeg directly without a shell. Keep $input_video, $subtitle_file_filter, ${audio_maps[@]} and $output_video.","reset":"Reset command","error":"Error","start_n":"Start · {n}","confirm":"Stop active renders and close?","active":"Active"},
@@ -732,8 +751,12 @@ TXT["ru"].update({"nav_queue":"Очередь","settings_sub":"Изменени�
 TXT["en"].update({"nav_queue":"Queue","settings_sub":"Changes apply instantly","sec_general":"General","sec_encoding":"Encoding","sec_system":"System","mode_params":"Parameters","mode_full":"Full command","check":"Check","not_found":"not found","adv_active":"Full command in use","ui_scale":"Interface scale","scale_hint":"Ctrl + / − to change, Ctrl + 0 to reset","scale_default":"Default"})
 TXT["ja"].update({"nav_queue":"キュー","settings_sub":"変更はすぐに反映されます","sec_general":"一般","sec_encoding":"エンコード","sec_system":"システム","mode_params":"パラメータ","mode_full":"コマンド全体","check":"確認","not_found":"見つかりません","adv_active":"コマンド全体を使用中","ui_scale":"UIの拡大率","scale_hint":"Ctrl + / − で変更、Ctrl + 0 でリセット","scale_default":"既定"})
 
+TXT["ru"].update({"download":"Скачать"})
+TXT["en"].update({"download":"Download"})
+TXT["ja"].update({"download":"ダウンロード"})
+
 def load_settings():
- d={"language":"ru","context_menu":False,"watermark":False,"ffmpeg_options":DEFAULT_OPTIONS,"advanced_command":"","notify_on_finish":"off"}
+ d={"language":"ru","context_menu":False,"watermark":False,"ffmpeg_options":ENCODER_PROFILES["cpu"],"advanced_command":"","notify_on_finish":"off"}
  try:d.update(json.loads(CONFIG_PATH.read_text(encoding="utf-8")))
  except (OSError,json.JSONDecodeError):pass
  if d.get("language") not in TXT:d["language"]="ru"
@@ -742,6 +765,8 @@ def load_settings():
  except (TypeError,ValueError):d["max_parallel"]=1
  try:d["ui_scale"]=max(50,min(200,int(d.get("ui_scale",100))))
  except (TypeError,ValueError):d["ui_scale"]=100
+ d=migrate_options(d)
+ d["ffmpeg_options"]=upgrade_default_mapping(d.get("ffmpeg_options",DEFAULT_OPTIONS))
  return d
 def save_settings(s):
  APP_DIR.mkdir(parents=True,exist_ok=True);CONFIG_PATH.write_text(json.dumps(s,ensure_ascii=False,indent=2),encoding="utf-8")
@@ -880,7 +905,9 @@ class HardsubStudio:
   self.nav_settings = NavItem(side, "⚙", self.t("settings"), lambda: self.show_page("settings"), compact=compact)
   self.nav_settings.pack(fill="x", padx=S(14), pady=S(2))
   self.nav_queue.set_selected(True)
-  self.page, self.settings_page, self.ed_mode, self.ed_buf = "queue", None, "params", {}
+  self.page, self.settings_page = "queue", None
+  self.ed_profile = matching_profile(self.settings.get("ffmpeg_options", DEFAULT_OPTIONS))
+  self.ed_draft = self.settings.get("ffmpeg_options", DEFAULT_OPTIONS)
   body = tk.Frame(self.content, bg=P["base"], padx=S(28), pady=S(22))
   body.pack(fill="both", expand=True)
   self.queue_page = body
@@ -1157,15 +1184,12 @@ class HardsubStudio:
   if j.cancel_requested:self.events.put(("exit",j,-1,"cancelled"));return
   maps=audio_maps(j.path);asspath=j.subtitle.resolve().as_posix().replace(":",r"\:").replace("'",r"\'")
   try:
-   advanced=self.settings.get("advanced_command","").strip()
-   if advanced:cmd=self.full_command(advanced,ffmpeg,j.path,j.output,asspath,maps)
-   else:
-    options=self.settings.get("ffmpeg_options",DEFAULT_OPTIONS).replace("{audio_maps}",shlex.join(maps))
-    args=shlex.split(options,posix=True)
-    if any(x in args for x in ("-i","-vf","-y","-filter:v","-filter_complex")):raise ValueError("-i, -vf and -y are fixed in the regular editor. Use full command editor to change them.")
-    if "-progress" not in args:args += ["-progress","pipe:1"]
-    elif args[args.index("-progress")+1:args.index("-progress")+2] != ["pipe:1"]:raise ValueError("Progress requires '-progress pipe:1'.")
-    cmd=[ffmpeg,"-y","-hide_banner","-i",str(j.path),"-vf",f"ass='{asspath}',format=yuv420p",*args,str(j.output)]
+   options=self.settings.get("ffmpeg_options",DEFAULT_OPTIONS).replace("{audio_maps}",shlex.join(maps))
+   args=shlex.split(options,posix=True)
+   if any(x in args for x in ("-i","-vf","-y","-filter:v","-filter_complex")):raise ValueError("-i, -vf and -y are fixed in the parameters editor.")
+   if "-progress" not in args:args += ["-progress","pipe:1"]
+   elif args[args.index("-progress")+1:args.index("-progress")+2] != ["pipe:1"]:raise ValueError("Progress requires '-progress pipe:1'.")
+   cmd=[ffmpeg,"-y","-hide_banner","-i",str(j.path),"-vf",f"ass='{asspath}',format=yuv420p",*args,str(j.output)]
    p=subprocess.Popen(cmd,stdout=subprocess.PIPE,stderr=subprocess.STDOUT,text=True,encoding="utf-8",errors="replace",bufsize=1,creationflags=NO_WINDOW)
    self.events.put(("process",j,p,"render"));assert p.stdout is not None
    for line in p.stdout:
@@ -1199,19 +1223,6 @@ class HardsubStudio:
    elif events and line.startswith("Format:"):
     lines.insert(i+1,r"Dialogue: 0,0:00:00.00,0:00:02.50,Без теней,Манипулятор,0,10,10,,{\fad(200,200)\fs20\an9\blur\3c&HFFDA1D&\bord1\3c&H000000&\c&HFDFDFD&\fnd_CCTimelord\b0\3a&H00&\4c&H000000&\4a&HFF&}Субтитры всех аниме в ТГ @maniarxi");break
   path.write_text("\n".join(lines)+"\n",encoding="utf-8")
-
- def full_command(self,template,ffmpeg,input_path,output_path,asspath,maps):
-  template=template.replace("\\\r\n"," ").replace("\\\n"," ")
-  tokens=shlex.split(template,posix=True);result=[]
-  for token in tokens:
-   if token.lower() in ("ffmpeg","ffmpeg.exe") and not result:result.append(ffmpeg)
-   elif token in ("$input_video","${input_video}"):result.append(str(input_path))
-   elif token in ("$output_video","${output_video}"):result.append(str(output_path))
-   elif token=="${audio_maps[@]}":result.extend(maps)
-   else:result.append(token.replace("$subtitle_file_filter",asspath).replace("${subtitle_file_filter}",asspath))
-  if not result or result[0]!=ffmpeg:raise ValueError("Full command must start with ffmpeg.")
-  if "-progress" not in result:result[-1:-1]=["-progress","pipe:1","-nostats"]
-  return result
 
  def cancel(self,j):
   if j.status=="checking":return
@@ -1348,8 +1359,9 @@ class HardsubStudio:
   b = self.card(inner).body
   head = tk.Frame(b, bg=bg)
   head.pack(fill="x", pady=(S(18), S(0)))
-  Segmented(head, [("params", self.t("mode_params")), ("full", self.t("mode_full"))], self.ed_mode,
-    self.switch_editor_mode, width=310, height=36).pack(side="right", padx=(S(16), 0))
+  self.profile_selector = Segmented(head, [("cpu", "CPU"), ("nvidia", "NVIDIA"), ("radeon", "RADEON"), ("custom", "Custom")],
+    self.ed_profile, self.switch_profile, width=340, height=36)
+  self.profile_selector.pack(side="right", padx=(S(16), 0))
   left = tk.Frame(head, bg=bg)
   left.pack(side="left", fill="x", expand=True)
   tk.Label(left, text=self.t("options"), bg=bg, fg=P["text"], font=(F, 10, "bold")).pack(anchor="w")
@@ -1369,11 +1381,10 @@ class HardsubStudio:
   field.pack(fill="x")
   field.tag_configure("flag", foreground=P["blue"])
   field.tag_configure("var", foreground=P["peach"])
-  field.bind("<KeyRelease>", lambda _e: self.paint_editor())
+  field.bind("<<Modified>>", self.editor_modified)
   self.ed_field = field
   row = tk.Frame(b, bg=bg)
   row.pack(fill="x", pady=(S(16), S(18)))
-  self.dialog_button(row, self.t("reset"), self.reset_editor, width=160).pack(side="left")
   self.dialog_button(row, self.t("save"), self.save_editor, True, width=170).pack(side="right")
   self.ed_status = tk.Label(row, text="", bg=bg, fg=P["green"], font=(F, 9, "bold"))
   self.ed_status.pack(side="right", padx=S(16))
@@ -1386,9 +1397,13 @@ class HardsubStudio:
   self.dialog_button(ctl, self.t("check"), self.check_deps, width=140).pack()
   self.dep_labels = {}
   for tool in ("ffmpeg", "ffprobe"):
-   lbl = tk.Label(b, text="", bg=bg, fg=P["sub"], font=("Consolas", 9), anchor="w", justify="left", wraplength=S(700))
-   lbl.pack(fill="x", pady=(S(0), S(10)))
+   row = tk.Frame(b, bg=bg)
+   row.pack(fill="x", pady=(S(0), S(10)))
+   lbl = tk.Label(row, text="", bg=bg, fg=P["sub"], font=("Consolas", 9), anchor="w", justify="left", wraplength=S(700))
+   lbl.pack(side="left", fill="x", expand=True)
    self.dep_labels[tool] = lbl
+  self.dep_download = self.dialog_button(b, self.t("download") + " FFmpeg",
+    lambda: webbrowser.open(FFMPEG_DOWNLOAD_URL), width=190)
   tk.Frame(inner, bg=base, height=S(24)).pack()
   self.root.after(80, self.check_deps)
 
@@ -1452,62 +1467,76 @@ class HardsubStudio:
   for m in re.finditer(r"\$\{[^}]+\}|\$[A-Za-z_]+|\{audio_maps\}", content):
    field.tag_add("var", f"1.0+{m.start()}c", f"1.0+{m.end()}c")
 
- def stash_editor(self):
-  try:
-   self.ed_buf[self.ed_mode] = self.ed_field.get("1.0", "end-1c")
-  except (AttributeError, tk.TclError):
-   pass
-
  def load_editor(self):
-  text = self.ed_buf.get(self.ed_mode)
-  if text is None:
-   if self.ed_mode == "params":
-    text = self.settings.get("ffmpeg_options", DEFAULT_OPTIONS)
-   else:
-    text = self.settings.get("advanced_command") or DEFAULT_COMMAND
+  text = self.ed_draft
+  self.ed_loading = True
+  self.ed_field.configure(state="normal")
   self.ed_field.delete("1.0", "end")
   self.ed_field.insert("1.0", text)
   self.ed_field.edit_reset()
+  self.ed_field.edit_modified(False)
+  self.ed_field.configure(state="normal" if self.ed_profile=="custom" else "disabled")
+  self.ed_loading = False
   self.paint_editor()
-  self.ed_hint.configure(text=(self.t("middle") + "\n" + self.t("fixed")) if self.ed_mode == "params" else self.t("warning"))
+  self.ed_hint.configure(text=self.t("middle") + "\n" + self.t("fixed"))
   self.update_ed_status()
 
- def switch_editor_mode(self, mode):
+ def stash_editor(self):
+  try:
+   self.ed_draft = self.ed_field.get("1.0", "end-1c")
+   if self.ed_profile=="custom":
+    self.remember_custom(self.ed_draft)
+  except (AttributeError, tk.TclError):pass
+
+ def remember_custom(self, text):
+  if self.settings.get("custom_options") != text:
+   self.settings["custom_options"]=text
+   save_settings(self.settings)
+
+ def editor_modified(self, _event=None):
+  if not self.ed_field.edit_modified():return
+  self.ed_field.edit_modified(False)
+  if getattr(self,"ed_loading",False):return
+  self.ed_draft = self.ed_field.get("1.0", "end-1c")
+  self.ed_profile = matching_profile(self.ed_draft)
+  if self.ed_profile=="custom":self.remember_custom(self.ed_draft)
+  else:self.ed_field.configure(state="disabled")
+  self.profile_selector.set(self.ed_profile)
+  self.paint_editor()
+
+ def switch_profile(self, profile):
   self.stash_editor()
-  self.ed_mode = mode
+  if profile == "custom":
+   self.ed_draft=self.settings.get("custom_options",self.ed_draft)
+   self.ed_profile="custom"
+  else:
+   self.ed_profile=profile
+   self.ed_draft=ENCODER_PROFILES[profile]
+  self.profile_selector.set(self.ed_profile)
   self.load_editor()
 
  def update_ed_status(self):
   try:
-   if self.settings.get("advanced_command", "").strip():
-    self.ed_status.configure(text="●  " + self.t("adv_active"), fg=P["peach"])
-   else:
-    self.ed_status.configure(text="")
+   self.ed_status.configure(text="")
   except tk.TclError:
    pass
 
  def save_editor(self):
   text = self.ed_field.get("1.0", "end-1c")
-  if self.ed_mode == "params":
-   self.settings["ffmpeg_options"] = text
-   self.settings["advanced_command"] = ""
-  else:
-   self.settings["advanced_command"] = text
+  self.settings["ffmpeg_options"] = text
+  self.settings["advanced_command"] = ""
+  if matching_profile(text)=="custom":self.settings["custom_options"]=text
   save_settings(self.settings)
-  self.ed_buf.pop(self.ed_mode, None)
+  self.ed_draft=text
   try:
    self.ed_status.configure(text="✓  " + self.t("saved"), fg=P["green"])
   except tk.TclError:
    return
   self.root.after(2200, self.update_ed_status)
 
- def reset_editor(self):
-  self.ed_field.delete("1.0", "end")
-  self.ed_field.insert("1.0", DEFAULT_OPTIONS if self.ed_mode == "params" else DEFAULT_COMMAND)
-  self.paint_editor()
-
  # ───────────── dependencies ─────────────
  def check_deps(self):
+  missing = False
   for tool, lbl in self.dep_labels.items():
    exe = shutil.which(tool)
    try:
@@ -1521,8 +1550,13 @@ class HardsubStudio:
      lbl.configure(text=f"✓  {tool}   {version}\n    {exe}", fg=P["green"])
     else:
      lbl.configure(text=f"✗  {tool}   {self.t('not_found')}", fg=P["red"])
+     missing = True
    except tk.TclError:
     return
+  if missing:
+   self.dep_download.pack(anchor="e", pady=(S(0), S(12)))
+  else:
+   self.dep_download.pack_forget()
 
  # ───────────── interface scale ─────────────
  def apply_scaling(self, pct):
